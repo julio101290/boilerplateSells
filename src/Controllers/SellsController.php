@@ -1080,13 +1080,16 @@ class SellsController extends BaseController {
 
                     $datosComprobante["folioActual"] = $folio;
 
-                    if ($this->comprobantesRD->update($datos["tipoComprobanteRD"], $datosComprobante))
-                        ;
+                    if ($this->comprobantesRD->update($datos["tipoComprobanteRD"], $datosComprobante));
                 }
+                
+                
 
-
-                $datosBitacora["description"] = "Se guardo la cotizacion con los siguientes datos" . json_encode($datos);
+                $datosBitacora["description"] = "Se guardo la venta con los siguientes datos" . json_encode($datos);
                 $datosBitacora["user"] = $userName;
+                $datosBitacora["module"] = "SELLS";
+                $datosBitacora["idMovModule"] = $idSellInserted;
+                
 
                 $this->log->save($datosBitacora);
 
@@ -1107,7 +1110,8 @@ class SellsController extends BaseController {
             /**
              * Verificamos que no tenga enlazado XML
              */
-            if ($this->xmlEnlace->select("*")->where("idDocumento", $backSell["id"])->countAllResults() > 0) {
+            if ($this->xmlEnlace->select("*")->where("idDocumento", $backSell["id"])->
+                    where("tipo","ven")->countAllResults() > 0) {
 
                 $this->sells->db->transRollback();
                 return $this->failNotFound('La Venta no se puede eliminar por que ya tiene timbre enlazado');
@@ -1313,6 +1317,8 @@ class SellsController extends BaseController {
                 $datosBitacora["description"] = "Se actualizo" . json_encode($datos) .
                         " Los datos anteriores son" . json_encode($backSell);
                 $datosBitacora["user"] = $userName;
+                $datosBitacora["module"] = "SELLS";
+                $datosBitacora["idMovModule"] = $backSell["id"];
                 $this->log->save($datosBitacora);
 
                 echo "Actualizado Correctamente";
