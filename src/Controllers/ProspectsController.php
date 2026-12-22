@@ -86,7 +86,7 @@ class ProspectsController extends BaseController {
     }
 
     /* =========================================================================
-     * ACCESS CONTROL HELPERS (COMPANIES, BRANCHES & VIEW-ALL PERMISSION)
+     * ACCESS CONTROL & UPLOAD LIMIT HELPERS
      * ========================================================================= */
 
     private function canViewAllBranchProspects(): bool {
@@ -99,25 +99,18 @@ class ProspectsController extends BaseController {
     }
 
     /**
-     * Resolve branches accessible by the authenticated user.
-     * Supports boilerplatebranchoffices automatically.
-     */
-
-    /**
      * Obtiene las sucursales autorizadas del usuario usando BranchofficesModel
      * y resuelve el idEmpresa correspondiente desde usuarios_sucursal.
      */
     private function getUserBranches(): array {
         $userId = (int) user()->id;
 
-        // Consulta directa con tu método estándar que ya funciona en los demás módulos
         $rows = $this->branchoffices->mdlSucursalesPorUsuario($userId);
 
         if (empty($rows)) {
             return [];
         }
 
-        // Mapa idSucursal => idEmpresa desde usuarios_sucursal (útil si el usuario tiene varias empresas)
         $pivotRows = $this->usuariosSucursal
                 ->select('idSucursal, idEmpresa')
                 ->where('idUsuario', $userId)
@@ -136,7 +129,6 @@ class ProspectsController extends BaseController {
         $normalized = [];
 
         foreach ($rows as $row) {
-            // Omitir sucursales con soft-delete
             if (!empty($row['deleted_at'])) {
                 continue;
             }
@@ -175,6 +167,10 @@ class ProspectsController extends BaseController {
      * Find a prospect ensuring branch access AND owner restriction when user lacks view-all permission
      */
     private function findAuthorizedProspect(int $id): ?array {
+        if ($id <= 0) {
+            return null;
+        }
+
         $branchIds = $this->getAuthorizedBranchIds();
         $builder = $this->prospects
                 ->where('id', $id)
@@ -189,6 +185,54 @@ class ProspectsController extends BaseController {
         }
 
         return $builder->first();
+    }
+
+    private function parseIniSizeToBytes(string $size): int {
+        $size = trim($size);
+        if ($size === '' || $size === '0') {
+            return 0;
+        }
+
+        $unit = strtolower(substr($size, -1));
+        $bytes = (int) $size;
+
+        switch ($unit) {
+            case 'g':
+                $bytes *= 1024;
+            // no break
+            case 'm':
+                $bytes *= 1024;
+            // no break
+            case 'k':
+                $bytes *= 1024;
+        }
+
+        return $bytes;
+    }
+
+    /**
+     * Detecta si PHP descartó $_POST y $_FILES por exceder post_max_size.
+     */
+    private function isPostSizeExceeded(): bool {
+        $contentLength = (int) ($this->request->getServer('CONTENT_LENGTH') ?? 0);
+        if ($contentLength <= 0) {
+            return false;
+        }
+
+        $postMaxBytes = $this->parseIniSizeToBytes((string) ini_get('post_max_size'));
+        if ($postMaxBytes > 0 && $contentLength > $postMaxBytes) {
+            return true;
+        }
+
+        return empty($_POST) && empty($_FILES);
+    }
+
+    private function postSizeExceededResponse() {
+        $limit = ini_get('post_max_size') ?: '8M';
+        return $this->response->setJSON([
+                    'status' => 'error',
+                    'message' => 'Los archivos adjuntos superan el tamaño máximo permitido por el servidor (' . $limit . '). Intenta subir imágenes más ligeras o menos archivos a la vez.',
+        ]);
     }
 
     /* =========================================================================
@@ -269,11 +313,9 @@ class ProspectsController extends BaseController {
         $branches = $this->getUserBranches();
         $branchMap = $this->getBranchMap($branches);
 
-        // Fetch prospects matching filters
         $prospectRows = $this->buildProspectsFilterQuery($filters)->get()->getResultArray();
         $prospectIds = array_map('intval', array_column($prospectRows, 'id'));
 
-        // Fetch projects for these prospects (or filtered directly)
         $projectRows = [];
         if (!empty($prospectIds)) {
             $projectRows = $this->db->table('prospect_projects p')
@@ -286,7 +328,6 @@ class ProspectsController extends BaseController {
                     ->getResultArray();
         }
 
-        // Visit counts per prospect and per project (total & current week)
         $weekStart = date('Y-m-d 00:00:00', strtotime('monday this week'));
         $visitRows = [];
         if (!empty($prospectIds)) {
@@ -417,7 +458,7 @@ class ProspectsController extends BaseController {
 
         $filename = 'prospects_' . date('Ymd_His') . '.csv';
         $handle = fopen('php://temp', 'r+');
-        fprintf($handle, chr(0xEF) . chr(0xBB) . chr(0xBF)); // UTF-8 BOM for Excel
+        fprintf($handle, chr(0xEF) . chr(0xBB) . chr(0xBF));
 
         fputcsv($handle, [
             'ID',
@@ -473,7 +514,7 @@ class ProspectsController extends BaseController {
         $dateTo = trim((string) ($this->request->getGetPost('date_to') ?? ''));
 
         if ($reqBranch > 0 && !in_array($reqBranch, $branchIds, true)) {
-            $reqBranch = -1; // Force empty result if unauthorized branch requested
+            $reqBranch = -1;
         }
 
         return [
@@ -547,13 +588,11 @@ class ProspectsController extends BaseController {
         $channel = $this->channels->find($prospect['sales_channel_id']);
         $customer = !empty($prospect['customer_id']) ? $this->customers->find($prospect['customer_id']) : null;
 
-        // Projects
         $projects = $this->projects
                 ->where('prospect_id', $prospect['id'])
                 ->orderBy('created_at', 'DESC')
                 ->findAll();
 
-        // Visits
         $visits = $this->db->table('prospect_visits v')
                 ->select('v.*, pr.title AS project_title')
                 ->join('prospect_projects pr', 'pr.id = v.project_id', 'left')
@@ -563,7 +602,6 @@ class ProspectsController extends BaseController {
                 ->get()
                 ->getResultArray();
 
-        // Competitor records joined with CompetitorCompaniesModel & CompetitorProductsModel
         $competitors = $this->db->table('prospect_competitor_records cr')
                 ->select('cr.*, cp.code AS product_code, cp.description AS product_name, cc.title AS company_title')
                 ->join('competitor_products cp', 'cp.id = cr.competitor_product_id', 'left')
@@ -575,7 +613,6 @@ class ProspectsController extends BaseController {
                 ->get()
                 ->getResultArray();
 
-        // Attachments grouped by entity (project, visit, competitor)
         $allAttachments = $this->attachments
                 ->where('prospect_id', $prospect['id'])
                 ->orderBy('id', 'ASC')
@@ -599,7 +636,6 @@ class ProspectsController extends BaseController {
             }
         }
 
-        // Visit counters per project
         $weekStart = date('Y-m-d 00:00:00', strtotime('monday this week'));
         $vTotal = [];
         $vWeek = [];
@@ -881,10 +917,21 @@ class ProspectsController extends BaseController {
      * ========================================================================= */
 
     public function saveProject() {
+        if ($this->isPostSizeExceeded()) {
+            return $this->postSizeExceededResponse();
+        }
+
         $post = $this->request->getPost();
         $prospectId = (int) ($post['prospect_id'] ?? 0);
-        $prospect = $this->findAuthorizedProspect($prospectId);
 
+        if ($prospectId <= 0) {
+            return $this->response->setJSON([
+                        'status' => 'error',
+                        'message' => 'No se recibió el identificador del prospecto. Recarga la página e intenta nuevamente.',
+            ]);
+        }
+
+        $prospect = $this->findAuthorizedProspect($prospectId);
         if (!$prospect) {
             return $this->response->setJSON([
                         'status' => 'error',
@@ -914,7 +961,8 @@ class ProspectsController extends BaseController {
             ]);
         }
 
-        $uploadedCount = $this->storeUploadedImages($prospectId, 'project', (int) $projectId);
+        $uploadWarnings = [];
+        $uploadedCount = $this->storeUploadedImages($prospectId, 'project', (int) $projectId, false, $uploadWarnings);
 
         $this->recordLog($prospectId, [
             'action' => 'project_added',
@@ -926,19 +974,43 @@ class ProspectsController extends BaseController {
             ],
                 ], user()->username);
 
+        $message = lang('prospects.msg.msg_project_saved');
+        if (!empty($uploadWarnings)) {
+            $message .= ' (Aviso en imágenes: ' . implode(' ', $uploadWarnings) . ')';
+        }
+
         return $this->response->setJSON([
                     'status' => 'success',
                     'project_id' => (int) $projectId,
-                    'message' => lang('prospects.msg.msg_project_saved'),
+                    'message' => $message,
         ]);
     }
 
     public function saveVisit() {
+        if ($this->isPostSizeExceeded()) {
+            return $this->postSizeExceededResponse();
+        }
+
         $post = $this->request->getPost();
         $prospectId = (int) ($post['prospect_id'] ?? 0);
         $projectId = (int) ($post['project_id'] ?? 0);
-        $prospect = $this->findAuthorizedProspect($prospectId);
 
+        // Respaldo seguro: si el modal perdió prospect_id pero envió project_id, resolverlo antes de validar permisos
+        if ($prospectId <= 0 && $projectId > 0) {
+            $fallbackProject = $this->projects->select('prospect_id')->find($projectId);
+            if ($fallbackProject) {
+                $prospectId = (int) $fallbackProject['prospect_id'];
+            }
+        }
+
+        if ($prospectId <= 0) {
+            return $this->response->setJSON([
+                        'status' => 'error',
+                        'message' => 'No se recibió el identificador del prospecto. Recarga la página e intenta nuevamente.',
+            ]);
+        }
+
+        $prospect = $this->findAuthorizedProspect($prospectId);
         if (!$prospect) {
             return $this->response->setJSON([
                         'status' => 'error',
@@ -961,7 +1033,6 @@ class ProspectsController extends BaseController {
         $lat = ($post['latitude'] ?? '') !== '' ? (float) $post['latitude'] : null;
         $lng = ($post['longitude'] ?? '') !== '' ? (float) $post['longitude'] : null;
 
-        // Calculate distance (km) against project coordinates or prospect coordinates
         $refLat = !empty($project['latitude']) ? (float) $project['latitude'] : (!empty($prospect['latitude']) ? (float) $prospect['latitude'] : null);
         $refLng = !empty($project['longitude']) ? (float) $project['longitude'] : (!empty($prospect['longitude']) ? (float) $prospect['longitude'] : null);
 
@@ -994,7 +1065,8 @@ class ProspectsController extends BaseController {
             ]);
         }
 
-        $uploadedCount = $this->storeUploadedImages($prospectId, 'visit', (int) $visitId);
+        $uploadWarnings = [];
+        $uploadedCount = $this->storeUploadedImages($prospectId, 'visit', (int) $visitId, false, $uploadWarnings);
 
         $this->recordLog($prospectId, [
             'action' => 'visit_added',
@@ -1007,18 +1079,34 @@ class ProspectsController extends BaseController {
             ],
                 ], user()->username);
 
+        $message = lang('prospects.msg.msg_visit_saved');
+        if (!empty($uploadWarnings)) {
+            $message .= ' (Aviso en imágenes: ' . implode(' ', $uploadWarnings) . ')';
+        }
+
         return $this->response->setJSON([
                     'status' => 'success',
                     'visit_id' => (int) $visitId,
-                    'message' => lang('prospects.msg.msg_visit_saved'),
+                    'message' => $message,
         ]);
     }
 
     public function saveCompetitorRecord() {
+        if ($this->isPostSizeExceeded()) {
+            return $this->postSizeExceededResponse();
+        }
+
         $post = $this->request->getPost();
         $prospectId = (int) ($post['prospect_id'] ?? 0);
-        $prospect = $this->findAuthorizedProspect($prospectId);
 
+        if ($prospectId <= 0) {
+            return $this->response->setJSON([
+                        'status' => 'error',
+                        'message' => 'No se recibió el identificador del prospecto. Recarga la página e intenta nuevamente.',
+            ]);
+        }
+
+        $prospect = $this->findAuthorizedProspect($prospectId);
         if (!$prospect) {
             return $this->response->setJSON([
                         'status' => 'error',
@@ -1085,9 +1173,9 @@ class ProspectsController extends BaseController {
             ]);
         }
 
-        $uploadedCount = $this->storeUploadedImages($prospectId, 'competitor', (int) $recordId, true);
+        $uploadWarnings = [];
+        $uploadedCount = $this->storeUploadedImages($prospectId, 'competitor', (int) $recordId, true, $uploadWarnings);
 
-        // 1. Log en bitácora del Prospecto
         $this->recordLog($prospectId, [
             'action' => 'competitor_added',
             'data' => [
@@ -1099,7 +1187,6 @@ class ProspectsController extends BaseController {
             ],
                 ], user()->username);
 
-        // 2. Log en bitácora de Prod. Competencia (competitor_records)
         $this->log->save([
             'description' => json_encode([
                 'action' => 'created',
@@ -1120,10 +1207,15 @@ class ProspectsController extends BaseController {
             'idMovModule' => (int) $recordId,
         ]);
 
+        $message = lang('prospects.msg.msg_competitor_saved');
+        if (!empty($uploadWarnings)) {
+            $message .= ' (Aviso en archivos: ' . implode(' ', $uploadWarnings) . ')';
+        }
+
         return $this->response->setJSON([
                     'status' => 'success',
                     'id' => (int) $recordId,
-                    'message' => lang('prospects.msg.msg_competitor_saved'),
+                    'message' => $message,
         ]);
     }
 
@@ -1150,7 +1242,6 @@ class ProspectsController extends BaseController {
             ]);
         }
 
-        // Si ya existe en esa sucursal, devolver el existente sin duplicar
         $existing = $this->competitorCompanies
                 ->where('branch_id', $branchId)
                 ->where('LOWER(title)', mb_strtolower($title))
@@ -1198,13 +1289,20 @@ class ProspectsController extends BaseController {
         ]);
     }
 
-    private function storeUploadedImages(int $prospectId, string $entityType, int $entityId, bool $allowPdf = false): int {
+    private function storeUploadedImages(int $prospectId, string $entityType, int $entityId, bool $allowPdf = false, array &$warnings = []): int {
         $files = $this->request->getFileMultiple('images');
+        if (empty($files)) {
+            $single = $this->request->getFile('images');
+            if ($single) {
+                $files = [$single];
+            }
+        }
+
         if (empty($files)) {
             return 0;
         }
 
-        $allowedMimes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+        $allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
         if ($allowPdf) {
             $allowedMimes[] = 'application/pdf';
         }
@@ -1218,10 +1316,27 @@ class ProspectsController extends BaseController {
 
         $saved = 0;
         foreach ($files as $file) {
-            if (!$file || !$file->isValid() || $file->hasMoved()) {
+            if (!$file || $file->getError() === UPLOAD_ERR_NO_FILE) {
                 continue;
             }
-            if (!in_array($file->getMimeType(), $allowedMimes, true) || $file->getSizeByUnit('mb') > 10) {
+
+            if ($file->getError() === UPLOAD_ERR_INI_SIZE || $file->getError() === UPLOAD_ERR_FORM_SIZE) {
+                $warnings[] = $file->getClientName() . ' supera el límite de servidor (' . (ini_get('upload_max_filesize') ?: '2M') . ').';
+                continue;
+            }
+
+            if (!$file->isValid() || $file->hasMoved()) {
+                $warnings[] = $file->getClientName() . ' no se pudo cargar correctamente.';
+                continue;
+            }
+
+            if (!in_array($file->getMimeType(), $allowedMimes, true)) {
+                $warnings[] = $file->getClientName() . ' tiene un formato no permitido.';
+                continue;
+            }
+
+            if ($file->getSizeByUnit('mb') > 10) {
+                $warnings[] = $file->getClientName() . ' supera los 10 MB permitidos.';
                 continue;
             }
 
@@ -1275,7 +1390,6 @@ class ProspectsController extends BaseController {
         $yearStart = $year . '-01-01 00:00:00';
         $yearEnd = $year . '-12-31 23:59:59';
 
-        // 1. Prospects in scope
         $pBuilder = $this->db->table('prospects')
                 ->select('id, branch_id, status, created_at, converted_at')
                 ->where('deleted_at', null)
@@ -1288,7 +1402,6 @@ class ProspectsController extends BaseController {
         }
         $prospects = $pBuilder->get()->getResultArray();
 
-        // Accessible prospect IDs for non-supervisors across the year
         $ownedProspectIds = [];
         if (!$canViewAll) {
             $allOwned = $this->db->table('prospects')
@@ -1301,7 +1414,6 @@ class ProspectsController extends BaseController {
             $ownedProspectIds = empty($allOwned) ? [0] : array_map('intval', array_column($allOwned, 'id'));
         }
 
-        // 2. Projects in scope
         $prBuilder = $this->db->table('prospect_projects')
                 ->select('id, branch_id, created_at')
                 ->where('deleted_at', null)
@@ -1313,7 +1425,6 @@ class ProspectsController extends BaseController {
         }
         $projects = $prBuilder->get()->getResultArray();
 
-        // 3. Visits in scope
         $vBuilder = $this->db->table('prospect_visits')
                 ->select('id, branch_id, visit_type, status_snapshot, visit_date')
                 ->where('deleted_at', null)
@@ -1325,7 +1436,6 @@ class ProspectsController extends BaseController {
         }
         $visits = $vBuilder->get()->getResultArray();
 
-        // 4. Competitor products in scope
         $cBuilder = $this->db->table('prospect_competitor_records')
                 ->select('id, branch_id, record_date, created_at')
                 ->where('deleted_at', null)
@@ -1337,7 +1447,6 @@ class ProspectsController extends BaseController {
         }
         $competitors = $cBuilder->get()->getResultArray();
 
-        // Monthly aggregation (1..12)
         $months = [];
         for ($m = 1; $m <= 12; $m++) {
             $months[$m] = [
@@ -1351,7 +1460,6 @@ class ProspectsController extends BaseController {
             ];
         }
 
-        // Branch aggregation
         $branchLabels = [];
         $prospectsByBr = [];
         $customersByBr = [];
